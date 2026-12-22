@@ -63,3 +63,7 @@ Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
 
 Capture tips: tune a few tens of kHz from 409.97 MHz, use a **low gain** (the burst is strong
 when the remote is near; clipped captures cannot be demodulated), 1.024 Msps is enough.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The radio side is your responsibility: check your local rules for 409.97 MHz before transmitting.
