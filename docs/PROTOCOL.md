@@ -1,8 +1,18 @@
 # Protocol notes
 
-Measured 2026-12-22 with an RTL-SDR (E4000 tuner) on the heater's boat; frames recorded
-while the remote was awake and while UP/DOWN were pressed. 44 of 44 frames in the
-capture decode with a valid CRC.
+Measured 2026-12-22 with an RTL-SDR (E4000 tuner) on the heater's boat, then confirmed by
+transmitting from a T-Deck (SX1262) and receiving the heater's answers on the same radio.
+44 of 44 frames in the first capture decode with a valid CRC.
+
+## Summary of what is established
+
+* The carrier is **fixed at 409.97 MHz**. The `channel` byte is only an address inside the frame; a
+  heater set to channel 177 still talks on 409.97 MHz. Channel and `id` just have to match.
+* The heater **does not transmit on its own**. It answers a poll (a type A frame with code 0), and then
+  broadcasts its status every 1.5 s for as long as it keeps being polled (the remote does this while awake).
+* Anything that can send a correct type A frame can control it. A **T-Deck at -3 dBm, 1 m away** does.
+* Transmit at the lowest power that works: 406.1-410 MHz is federal spectrum in the US (the heater is a
+  China-market part; 409.75-409.99 MHz is a licence-free 0.5 W band there).
 
 ## Physical layer (measured)
 
@@ -61,12 +71,13 @@ commands). It is not proven.
 
 ## Not known
 
-* Meaning of every payload byte, key codes, whether there are frames for power on/off,
-  mode (air / water) and fan or pump level.
-* Why the 1.5 s frames stop when the remote sleeps (keep-alive, or a reply to something).
-* Pairing: how the channel/id are exchanged.
-* The exact CC1101 settings (`python -m diesel_combo_rf cc1101` prints computed values that have
-  not been tried on hardware).
+* The run-state, start/shutdown and fault codes (status payload bytes 9 and 13, and what the temperature
+  field does while starting and cooling, have not been mapped).
+* What the water key's two frames mean (see below), and whether the gear keys can be driven past 4 reliably
+  (gears 5-7 were seen only in short tests).
+* There is **no pairing**: nothing is exchanged. Matching channel and id is all it takes.
+* The CC1101 route: a common 433 MHz CC1101 board neither receives nor transmits usefully at 410 MHz.
+  `python -m diesel_combo_rf cc1101` prints register values for a board that could.
 
 ## How it was found
 
@@ -93,3 +104,29 @@ The fan ramps ~60-120 rpm/s and falls faster (4560 -> 2640 in 8 s). Temperature 
 is live but slow: 154 -> 156 C over ~1 min at high rpm. PA (payload 5) stayed 102 throughout.
 Voltage sags from ~11.85 V to ~11.3 V at high rpm. The remote stops sending keys/status
 about 20 s after the last activity (monitor reported QUIET at 13:41:37).
+
+## Remote key frames (type A payload, observed 2026-12-22 15:35-15:46)
+
+Payload = bytes after `len channel id`; only the first three matter, the rest are 0.
+
+| key | p0 | p1 | p2 | status |
+|---|---|---|---|---|
+| idle poll | 00 | 00 | 00 | confirmed: wakes the heater |
+| gear N (1-7) | N | 00 | 00 | confirmed (gear 2 -> 2880 rpm) |
+| power on | 00 | 01 | 00 | confirmed: the heater started a few seconds later |
+| power off | 00 | 02 | 02 | confirmed by the operator pressing the same key while it ran |
+| water key, press A | 00 | 01 | 01 | **unlabeled**: it alternates with press B |
+| water key, press B | 00 | 00 | 02 | **unlabeled** |
+
+A press is sent as 5-6 copies about 0.3 s apart. The power key alternates on/off the same way the water
+key alternates its two frames; whether p1/p2 are a (target, opcode) pair or two separate fields is not
+settled by this data (power on and the water key's first frame share (p0, p1) but not p2).
+
+Heater behaviour on power-on (T 46 C, 12.05 V): fan 0 -> 360 -> 1440 -> ~1700 rpm in about 6 s then
+~1650 rpm; supply voltage sags to about 9.7 V while the glow plug heats.
+
+## Control from Home Assistant
+
+`esphome/tdeck/` implements this: it polls with a type A idle frame every 3 s (the "Heater Polling"
+switch turns that off), reads type B frames, and sends type A frames for gear, power and the water key.
+Frames are sent at -3 dBm, 2 repeats for gear, 6 for power and the water key.
