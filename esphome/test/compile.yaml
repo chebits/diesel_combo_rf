@@ -1,0 +1,32 @@
+esphome:
+  name: diesel-combo-test
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: arduino
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+
+spi:
+  clk_pin: 40
+  mosi_pin: 39
+  miso_pin: 3
+
+diesel_combo:
+  cs_pin: 4
+  channel: 81
+  heater_id: 58
+  fan_rpm: {name: Heater Fan Speed}
+  temperature: {name: Heater Temperature}
+  voltage: {name: Heater Voltage}
+  pa: {name: Heater PA}
+  gear: {name: Heater Remote Gear}
+  rssi: {name: Heater Link RSSI}
+  remote_awake: {name: Heater Remote Awake}
+  last_frame: {name: Heater Last Frame}

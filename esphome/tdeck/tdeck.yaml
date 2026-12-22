@@ -1,0 +1,203 @@
+substitutions:
+  heater_channel: "81"   # the heater's channel setting (its address on air)
+  heater_id: "58"
+  tx_dbm: "-3"           # 1 m from the heater works at -3 dBm; the T-Deck sits next to it
+
+esphome:
+  name: tdeck-sweep
+  friendly_name: Diesel heater bridge
+  includes:
+    - sx.h
+  on_boot:
+    then:
+      - lambda: |-
+          sx::hchan = ${heater_channel};
+          sx::hid = ${heater_id};
+          sx::hdbm = ${tx_dbm};
+          sx::heater_on = true;
+          sx::start();
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  reboot_timeout: 0s
+
+api:
+  reboot_timeout: 0s
+  actions:
+    - action: env
+      variables:
+        freq: float
+        thr: int
+      then:
+        - lambda: 'sx::env(freq, thr);'
+    - action: park
+      variables:
+        freq: float
+      then:
+        - lambda: 'sx::park(freq);'
+    - action: ping
+      variables:
+        count: int
+        freq: float
+        dbm: int
+      then:
+        - lambda: 'sx::ping(count, freq, dbm);'
+    - action: sendframe   # one framed 2-GFSK burst of already-Manchester-coded chips (hex), TRANSMITS
+      variables:
+        freq: float
+        dbm: int
+        repeat: int
+        chips: string
+      then:
+        - lambda: 'sx::sendframe(freq, dbm, repeat, chips);'
+    - action: listen   # receive the heater's frames (2-GFSK 50 kBd, sync 2D D4) and log decoded ones
+      variables:
+        freq: float
+        secs: int
+      then:
+        - lambda: 'sx::listen(freq, secs);'
+    - action: setbw
+      variables:
+        code: int
+      then:
+        - lambda: 'sx::setbw(code);'
+    - action: rawdump
+      variables:
+        windows: int
+      then:
+        - lambda: 'sx::setraw(windows);'
+    - action: sweep
+      variables:
+        lo: float
+        hi: float
+        step: float
+      then:
+        - lambda: 'sx::range(lo, hi, step);'
+
+ota:
+  platform: esphome
+
+# Heater values, decoded on the device. Everything goes unknown 8 s after the last status frame.
+sensor:
+  - platform: template
+    name: "Heater Fan Speed"
+    unit_of_measurement: rpm
+    icon: mdi:fan
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: 'return sx::fresh(sx::st.t_status, 8000) ? (float) sx::st.rpm : NAN;'
+  - platform: template
+    name: "Heater Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: 'return sx::fresh(sx::st.t_status, 8000) ? (float) sx::st.temp : NAN;'
+  - platform: template
+    name: "Heater Voltage"
+    unit_of_measurement: V
+    device_class: voltage
+    accuracy_decimals: 2
+    update_interval: 2s
+    lambda: 'return sx::fresh(sx::st.t_status, 8000) ? (float) sx::st.volts : NAN;'
+  - platform: template
+    name: "Heater PA"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 2s
+    lambda: 'return sx::fresh(sx::st.t_status, 8000) ? (float) sx::st.pa : NAN;'
+  - platform: template
+    name: "Heater Remote Gear"
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: 'return sx::st.rgear > 0 ? (float) sx::st.rgear : NAN;'
+  - platform: template
+    name: "Heater Frames OK"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: 'return (float) sx::st.ok;'
+
+binary_sensor:
+  - platform: template
+    name: "Heater Link"
+    device_class: connectivity
+    lambda: 'return sx::fresh(sx::st.t_status, 8000);'
+
+switch:
+  - platform: template
+    name: "Heater Polling"
+    icon: mdi:radio-tower
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - lambda: 'sx::poll_on = true;'
+    turn_off_action:
+      - lambda: 'sx::poll_on = false;'
+  # Heater power: the remote's one power key, sent as its two codes (on 00 01 00, off 00 02 02, 6 copies).
+  # State follows the fan: on while it turns (the fan also runs during cooldown, so cooldown reads on).
+  - platform: template
+    name: "Heater Power"
+    icon: mdi:fire
+    lambda: 'return sx::fresh(sx::st.t_status, 8000) ? optional<bool>(sx::st.rpm > 0) : optional<bool>();'
+    turn_on_action:
+      - lambda: 'sx::pwr_cmd = 1;'
+    turn_off_action:
+      - lambda: 'sx::pwr_cmd = 2;'
+
+# TRANSMITS a remote-style gear command when you pick a gear. Picking does nothing at boot.
+select:
+  - platform: template
+    name: "Heater Gear"
+    icon: mdi:numeric
+    optimistic: true
+    options: ["1", "2", "3", "4", "5", "6", "7"]
+    set_action:
+      - lambda: 'sx::gear_cmd = atoi(x.c_str());'
+
+number:
+  - platform: template
+    name: "Heater Channel"
+    icon: mdi:radio
+    entity_category: config
+    min_value: 0
+    max_value: 255
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: ${heater_channel}
+    set_action:
+      - lambda: 'sx::hchan = (int) x;'
+  - platform: template
+    name: "Heater ID"
+    icon: mdi:identifier
+    entity_category: config
+    min_value: 0
+    max_value: 255
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: ${heater_id}
+    set_action:
+      - lambda: 'sx::hid = (int) x;'
+
+# TRANSMIT the remote's power codes (observed 2026-12-22: on = 00 01 00, off = 00 02 02, six copies each).
+button:
+  # The remote's 4th key (water heating, probably). It alternates two frames; which is on/off is untested,
+  # so this just alternates the same way. Untested against the real water system.
+  - platform: template
+    name: "Heater Toggle Water"
+    icon: mdi:water-boiler
+    on_press:
+      - lambda: 'sx::wtr_cmd = 1;'
