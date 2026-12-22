@@ -10,3 +10,11 @@ fan rpm, temperature, voltage, link, gear select, power switch and a water-key t
 - Power on `00 01 00`, power off `00 02 02` (verified). The water-key button alternates `00 01 01` / `00 00 02` and is untested: which is on and which is off is unknown.
 - This is a plain ESPHome config plus an `includes:` header (`sx.h`: the SX1262 driver and the heater code), not yet a packaged `external_components` module.
 - This transmits on 409.97 MHz, which is licensed spectrum in the US (federal band). Know your local rules; keep it minimal.
+
+## Gear thermostat (on the device)
+
+"Heater Thermostat" (off by default) steps the gear +/-1 every step interval while the heater runs: up when the
+followed sensor is below target - band, down when above target + band, within min..max gear. It never switches the
+heater on or off. The target, band, step interval, gear limits and the followed sensor (type its entity id into
+"Heater Thermostat Sensor") are entities on the device and survive reboots. "Heater Thermostat Reading" shows what it sees.
+It works from the Heater Gear select (what was last sent); a gear set on the remote is not seen. Untested against a cold cabin.

@@ -1,6 +1,7 @@
 substitutions:
   heater_channel: "81"   # the heater's channel setting (its address on air)
   heater_id: "58"
+  cabin_sensor: sensor.vberth_environment_temperature   # default for the "Heater Thermostat Sensor" box (change it live in HA)
   tx_dbm: "-3"           # 1 m from the heater works at -3 dBm; the T-Deck sits next to it
 
 esphome:
@@ -16,6 +17,15 @@ esphome:
           sx::hdbm = ${tx_dbm};
           sx::heater_on = true;
           sx::start();
+          id(th_sel) = id(th_sensor).state;
+          if (!id(th_sel).empty()) esphome::api::global_api_server->subscribe_home_assistant_state(id(th_sel), esphome::optional<std::string>(), std::function<void(esphome::StringRef)>([](esphome::StringRef st) { auto v = esphome::parse_number<float>(std::string(st.c_str(), st.size())); id(th_temp) = v.has_value() ? v.value() : NAN; }));
+globals:
+  - id: th_sel      # the sensor entity id being followed
+    type: std::string
+  - id: th_temp     # its latest numeric state (NAN until it reports)
+    type: float
+    initial_value: 'NAN'
+
 esp32:
   board: esp32-s3-devkitc-1
   flash_size: 16MB
@@ -126,6 +136,19 @@ sensor:
     entity_category: diagnostic
     update_interval: 30s
     lambda: 'return (float) sx::st.ok;'
+  - platform: template
+    name: "Heater Thermostat Reading"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: 'return id(th_temp);'
+  # Needed so the firmware has HA-state subscriptions at all; the sensor the thermostat really follows is
+  # the "Heater Thermostat Sensor" text box (subscribed at runtime). Unused otherwise.
+  - platform: homeassistant
+    id: cabin_default
+    entity_id: ${cabin_sensor}
+    internal: true
 
 binary_sensor:
   - platform: template
@@ -147,19 +170,29 @@ switch:
   # State follows the fan: on while it turns (the fan also runs during cooldown, so cooldown reads on).
   - platform: template
     name: "Heater Power"
+    id: heater_power
     icon: mdi:fire
     lambda: 'return sx::fresh(sx::st.t_status, 8000) ? optional<bool>(sx::st.rpm > 0) : optional<bool>();'
     turn_on_action:
       - lambda: 'sx::pwr_cmd = 1;'
     turn_off_action:
       - lambda: 'sx::pwr_cmd = 2;'
+  # Gear thermostat: never turns the heater on or off, only steps the gear +/-1 (see the interval below).
+  - platform: template
+    name: "Heater Thermostat"
+    id: heater_thermostat
+    icon: mdi:thermostat-auto
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
 
 # TRANSMITS a remote-style gear command when you pick a gear. Picking does nothing at boot.
 select:
   - platform: template
     name: "Heater Gear"
+    id: heater_gear
     icon: mdi:numeric
     optimistic: true
+    restore_value: true
     options: ["1", "2", "3", "4", "5", "6", "7"]
     set_action:
       - lambda: 'sx::gear_cmd = atoi(x.c_str());'
@@ -192,6 +225,64 @@ number:
     set_action:
       - lambda: 'sx::hid = (int) x;'
 
+  - platform: template
+    name: "Heater Target Temperature"
+    id: th_target
+    icon: mdi:thermometer-check
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 10
+    max_value: 30
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 20
+  - platform: template
+    name: "Heater Thermostat Band"
+    id: th_band
+    icon: mdi:arrow-expand-vertical
+    unit_of_measurement: "°C"
+    min_value: 0.5
+    max_value: 5
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 1.5
+  - platform: template
+    name: "Heater Thermostat Step Interval"
+    id: th_step
+    icon: mdi:timer-sand
+    unit_of_measurement: min
+    min_value: 2
+    max_value: 60
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+  - platform: template
+    name: "Heater Thermostat Min Gear"
+    id: th_min
+    min_value: 1
+    max_value: 7
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 1
+  - platform: template
+    name: "Heater Thermostat Max Gear"
+    id: th_max
+    min_value: 1
+    max_value: 7
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 4
+
 # TRANSMIT the remote's power codes (observed 2026-12-22: on = 00 01 00, off = 00 02 02, six copies each).
 button:
   # The remote's 4th key (water heating, probably). It alternates two frames; which is on/off is untested,
@@ -201,3 +292,52 @@ button:
     icon: mdi:water-boiler
     on_press:
       - lambda: 'sx::wtr_cmd = 1;'
+
+# Every minute: while the thermostat is on, the heater runs and the link is up, step the gear +1 when the
+# cabin is below target - band, -1 when above target + band, within [min, max], at most one step per
+# step interval (the cabin answers slowly). The gear it works from is the Heater Gear select (what was
+# last sent); a gear set on the remote is not seen.
+interval:
+  - interval: 60s
+    then:
+      - lambda: |-
+          static uint32_t last_step = 0;
+          if (!id(heater_thermostat).state || !id(heater_power).state) return;
+          if (!sx::fresh(sx::st.t_status, 8000) || std::isnan(id(th_temp))) return;
+          const uint32_t now = millis();
+          if (last_step != 0 && now - last_step < (uint32_t) (id(th_step).state * 60000.0f)) return;
+          const int gear = atoi(id(heater_gear).current_option().c_str());
+          const float t = id(th_temp), target = id(th_target).state, band = id(th_band).state;
+          int next = gear;
+          if (t < target - band && gear < (int) id(th_max).state) next = gear + 1;
+          else if (t > target + band && gear > (int) id(th_min).state) next = gear - 1;
+          if (gear < 1 || next == gear) return;
+          last_step = now;
+          ESP_LOGI("thermostat", "%.1f C vs %.1f +/-%.1f: gear %d -> %d", t, target, band, gear, next);
+          auto call = id(heater_gear).make_call();
+          call.set_option(std::to_string(next));
+          call.perform();
+
+# Which HA sensor the thermostat follows: type its entity id (e.g. sensor.vberth_environment_temperature).
+text:
+  - platform: template
+    name: "Heater Thermostat Sensor"
+    id: th_sensor
+    icon: mdi:thermometer
+    mode: text
+    min_length: 0
+    max_length: 80
+    optimistic: true
+    restore_value: true
+    initial_value: ${cabin_sensor}
+    set_action:
+      - lambda: |-
+          if (x.empty() || x == id(th_sel)) return;
+          id(th_sel) = x;
+          id(th_temp) = NAN;
+          const std::string want = x;
+          esphome::api::global_api_server->subscribe_home_assistant_state(want, esphome::optional<std::string>(), std::function<void(esphome::StringRef)>([want](esphome::StringRef st) {
+            if (id(th_sel) != want) return;
+            auto v = esphome::parse_number<float>(std::string(st.c_str(), st.size()));
+            id(th_temp) = v.has_value() ? v.value() : NAN;
+          }));
